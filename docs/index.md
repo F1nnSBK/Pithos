@@ -121,5 +121,5 @@ Single-thread CPU evaluation on `N = 20,000` Matryoshka-structured embeddings (`
 - [**GPU Acceleration**](cuda_integration.md): Architecture of CUDA kernels, unified host-device DMA, and multi-stream execution.
 - [**C-API Reference**](c_api_reference.md): Complete specification of C/C++ bindings, structs, and FFI interoperability.
 - [**Mathematical Foundations**](math_theory.md): Row-norm prefix energy distribution, Kronecker/Hadamard isometric rotations, and MIH collision bounds.
-- [**Release Notes**](release_notes.md): Detailed changelog for Pithos v2.0.0 through v2.2.6 releases.
+- [**Release Notes**](release_notes.md): Detailed changelog for Pithos v2.0.0 through v2.2.7 releases.
 - [**Roadmap & Next Steps**](next_steps.md): FPGA co-design, distributed clustering, and heterogeneous execution.

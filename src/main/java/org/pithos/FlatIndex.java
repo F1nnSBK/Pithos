@@ -35,6 +35,7 @@ public class FlatIndex implements Index {
 
     public static final float[] FP8_E4M3_LUT = new float[256];
     public static final float[] FP4_E2M1_LUT = VectorDb.FP4_E2M1_TABLE;
+    public static final long DEFAULT_PREFIX_ROUTING_MIN_SIZE = 500_000L;
 
     static {
         for (int i = 0; i < 256; i++) {
@@ -78,6 +79,9 @@ public class FlatIndex implements Index {
     private static final ThreadLocal<long[]> VISITED_SCRATCH = ThreadLocal.withInitial(() -> new long[1024]);
     private static final ThreadLocal<float[]> QUERY_LUT_SCRATCH = new ThreadLocal<>();
     private static final ThreadLocal<float[]> DB_FLOAT_SCRATCH = new ThreadLocal<>();
+    private static final ThreadLocal<float[]> CENTERED_QUERY_SCRATCH = new ThreadLocal<>();
+    private final float[] routingMean;
+    private volatile long prefixRoutingMinSize = DEFAULT_PREFIX_ROUTING_MIN_SIZE;
     private final boolean sidecarInWhtSpace;
     private final boolean allTiers64Aligned;
     private final int totalTierLongs;
@@ -129,6 +133,29 @@ public class FlatIndex implements Index {
         return sidecarInWhtSpace;
     }
 
+    /// Returns true if this index applies decoupled corpus mean-centering for binary routing.
+    public boolean hasRoutingMean() {
+        return routingMean != null;
+    }
+
+    /// Transforms and 1-bit quantizes a query in the index's binary routing space.
+    public long[] transformAndQuantizeQuery(float[] query) {
+        return transformOperator.quantize1Bit(computeRoutingZ(query, null));
+    }
+
+    /// Returns the minimum index size at which Gate 0 MIH prefix routing is enabled.
+    public long getPrefixRoutingMinSize() {
+        return prefixRoutingMinSize;
+    }
+
+    /// Configures the minimum index size required before Gate 0 MIH prefix routing activates.
+    public void setPrefixRoutingMinSize(long minSize) {
+        if (minSize < 0) {
+            throw new IllegalArgumentException("prefixRoutingMinSize must be non-negative: " + minSize);
+        }
+        this.prefixRoutingMinSize = minSize;
+    }
+
     public FlatIndex(MemorySegment baseSegment, MemorySegment idsSegment, MemorySegment[] tierSegments,
             MemorySegment metadataSegment, MemorySegment fp16Segment,
             byte planetId, long planetRadius, int dimension, int numTiers, int[] tiers, long size,
@@ -160,6 +187,16 @@ public class FlatIndex implements Index {
             byte planetId, long planetRadius, int dimension, int numTiers, int[] tiers, long size,
             float[] cumulativeEnergy, int qMode, int sidecarMode, String userMetadataJson, MemorySegment metadataPayloadSegment,
             MemorySegment prefixOffsetsSegment, MemorySegment prefixPostingsSegment) {
+        this(baseSegment, idsSegment, tierSegments, metadataSegment, fp16Segment, fp8Segment, fp4Segment,
+                planetId, planetRadius, dimension, numTiers, tiers, size, cumulativeEnergy, qMode, sidecarMode,
+                userMetadataJson, metadataPayloadSegment, prefixOffsetsSegment, prefixPostingsSegment, null);
+    }
+
+    public FlatIndex(MemorySegment baseSegment, MemorySegment idsSegment, MemorySegment[] tierSegments,
+            MemorySegment metadataSegment, MemorySegment fp16Segment, MemorySegment fp8Segment, MemorySegment fp4Segment,
+            byte planetId, long planetRadius, int dimension, int numTiers, int[] tiers, long size,
+            float[] cumulativeEnergy, int qMode, int sidecarMode, String userMetadataJson, MemorySegment metadataPayloadSegment,
+            MemorySegment prefixOffsetsSegment, MemorySegment prefixPostingsSegment, float[] routingMean) {
         this.baseSegment = baseSegment;
         this.idsSegment = idsSegment;
         this.tierSegments = tierSegments;
@@ -178,6 +215,7 @@ public class FlatIndex implements Index {
         this.qMode = qMode;
         this.userMetadataJson = userMetadataJson;
         this.metadataPayloadSegment = metadataPayloadSegment;
+        this.routingMean = (routingMean != null) ? Arrays.copyOf(routingMean, routingMean.length) : null;
         this.isSingleFileContainer = (userMetadataJson != null || metadataPayloadSegment != null);
         this.sidecarInWhtSpace = !this.isSingleFileContainer
                 || (userMetadataJson != null
@@ -428,9 +466,11 @@ public class FlatIndex implements Index {
                     }
                 }
 
+                float[] routingMean = PithosContainer.extractRoutingMean(tocJson, dimension);
+
                 return new FlatIndex(containerSegment, idsSegment, tierSegments, null, fp16Segment, fp8Segment, fp4Segment,
                         (byte) 0, 0L, dimension, numTiers, tiers, totalRecords, cumulativeEnergy, qMode, sidecarMode,
-                        tocJson, metadataPayloadSegment, prefixOffsetsSegment, prefixPostingsSegment);
+                        tocJson, metadataPayloadSegment, prefixOffsetsSegment, prefixPostingsSegment, routingMean);
             } catch (Exception e) {
                 if (isPithosExt || isPithosMagic) {
                     throw new IOException("Failed to load Pithos container '" + mainPath + "': " + e.getMessage(), e);
@@ -566,151 +606,11 @@ public class FlatIndex implements Index {
             return empty;
         }
 
-        if (hasPrefixTable && size > 2048) {
+        if (hasPrefixTable && size >= prefixRoutingMinSize) {
             return searchWithPrefixRouting(queries, k);
         }
 
         return searchLinearScanParallel(queries, k);
-    }
-
-    private void evaluateCandidateGate2(
-            long rowIdx,
-            int activeT,
-            float[] zQuery,
-            long[] bQuery,
-            long[] bQueryMask,
-            int[] topDists,
-            long[] topRowIds,
-            int kCandidate) {
-        if (metadataSegment != null && (metadataSegment.get(ValueLayout.JAVA_LONG, rowIdx * 8L) & 1L) == 1L) {
-            return;
-        }
-
-        int currentLimit = topDists[kCandidate - 1];
-        int totalDist = 0;
-
-        if (qMode == 1) { // 2-bit QJL
-            for (int tierIdx = 0; tierIdx <= activeT; tierIdx++) {
-                int numLongs = tierLongs[tierIdx];
-                int width = tierSizes[tierIdx];
-                int offset = tierOffsets[tierIdx];
-                MemorySegment tierSeg = tierSegments[tierIdx];
-                int tierDist = 0;
-                if ((width & 63) == 0) {
-                    long baseOffset = rowIdx * (numLongs * 16L);
-                    int l = 0;
-                    for (; l + 3 < numLongs; l += 4) {
-                        long s0 = tierSeg.get(ValueLayout.JAVA_LONG, baseOffset + (l * 8L));
-                        long m0 = tierSeg.get(ValueLayout.JAVA_LONG, baseOffset + (numLongs * 8L) + (l * 8L));
-                        long s1 = tierSeg.get(ValueLayout.JAVA_LONG, baseOffset + ((l + 1) * 8L));
-                        long m1 = tierSeg.get(ValueLayout.JAVA_LONG, baseOffset + (numLongs * 8L) + ((l + 1) * 8L));
-                        long s2 = tierSeg.get(ValueLayout.JAVA_LONG, baseOffset + ((l + 2) * 8L));
-                        long m2 = tierSeg.get(ValueLayout.JAVA_LONG, baseOffset + (numLongs * 8L) + ((l + 2) * 8L));
-                        long s3 = tierSeg.get(ValueLayout.JAVA_LONG, baseOffset + ((l + 3) * 8L));
-                        long m3 = tierSeg.get(ValueLayout.JAVA_LONG, baseOffset + (numLongs * 8L) + ((l + 3) * 8L));
-
-                        tierDist += 4 * Long.bitCount(m0 & bQueryMask[offset + l] & (s0 ^ bQuery[offset + l])) + Long.bitCount(m0 ^ bQueryMask[offset + l])
-                                  + 4 * Long.bitCount(m1 & bQueryMask[offset + l + 1] & (s1 ^ bQuery[offset + l + 1])) + Long.bitCount(m1 ^ bQueryMask[offset + l + 1])
-                                  + 4 * Long.bitCount(m2 & bQueryMask[offset + l + 2] & (s2 ^ bQuery[offset + l + 2])) + Long.bitCount(m2 ^ bQueryMask[offset + l + 2])
-                                  + 4 * Long.bitCount(m3 & bQueryMask[offset + l + 3] & (s3 ^ bQuery[offset + l + 3])) + Long.bitCount(m3 ^ bQueryMask[offset + l + 3]);
-                    }
-                    for (; l < numLongs; l++) {
-                        long dbSign = tierSeg.get(ValueLayout.JAVA_LONG, baseOffset + (l * 8L));
-                        long dbMask = tierSeg.get(ValueLayout.JAVA_LONG, baseOffset + (numLongs * 8L) + (l * 8L));
-                        long qSign = bQuery[offset + l];
-                        long qMask = bQueryMask[offset + l];
-                        tierDist += 4 * Long.bitCount(dbMask & qMask & (dbSign ^ qSign)) + Long.bitCount(dbMask ^ qMask);
-                    }
-                } else {
-                    int halfBytes = (width + 7) / 8;
-                    long baseOffset = rowIdx * (2L * halfBytes);
-                    for (int l = 0; l < numLongs; l++) {
-                        int validBytes = Math.min(8, halfBytes - l * 8);
-                        int remBits = Math.min(64, width - (l << 6));
-                        long bitMask = (remBits == 64) ? -1L : ((1L << remBits) - 1L);
-                        long dbSign = readTierWord(tierSeg, baseOffset + (l * 8L), validBytes) & bitMask;
-                        long dbMask = readTierWord(tierSeg, baseOffset + halfBytes + (l * 8L), validBytes) & bitMask;
-                        long qSign = bQuery[offset + l] & bitMask;
-                        long qMask = bQueryMask[offset + l] & bitMask;
-                        tierDist += 4 * Long.bitCount(dbMask & qMask & (dbSign ^ qSign)) + Long.bitCount(dbMask ^ qMask);
-                    }
-                }
-                totalDist += tierDist;
-                if (totalDist > currentLimit) break;
-            }
-        } else if (qMode == 2) { // Float-Hybrid
-            float[] dbFloat = DB_FLOAT_SCRATCH.get();
-            if (dbFloat == null || dbFloat.length < dimension) {
-                dbFloat = new float[dimension];
-                DB_FLOAT_SCRATCH.set(dbFloat);
-            }
-            int dimOffset = 0;
-            for (int tierIdx = 0; tierIdx < numTiers; tierIdx++) {
-                int width = tierSizes[tierIdx];
-                long baseOffset = rowIdx * (width * 4L);
-                MemorySegment.copy(tierSegments[tierIdx], ValueLayout.JAVA_FLOAT, baseOffset, dbFloat, dimOffset, width);
-                dimOffset += width;
-            }
-            totalDist = (int) (transformOperator.computeL2Float(zQuery, dbFloat) * 1000f);
-        } else { // 1-bit unrolled 8x
-            for (int tierIdx = 0; tierIdx <= activeT; tierIdx++) {
-                int numLongs = tierLongs[tierIdx];
-                int width = tierSizes[tierIdx];
-                int offset = tierOffsets[tierIdx];
-                MemorySegment tierSeg = tierSegments[tierIdx];
-                int tierDist = 0;
-                if ((width & 63) == 0) {
-                    long baseOffset = rowIdx * (numLongs * 8L);
-                    int l = 0;
-                    for (; l + 7 < numLongs; l += 8) {
-                        long w0 = tierSeg.get(ValueLayout.JAVA_LONG, baseOffset + (l * 8L));
-                        long w1 = tierSeg.get(ValueLayout.JAVA_LONG, baseOffset + ((l + 1) * 8L));
-                        long w2 = tierSeg.get(ValueLayout.JAVA_LONG, baseOffset + ((l + 2) * 8L));
-                        long w3 = tierSeg.get(ValueLayout.JAVA_LONG, baseOffset + ((l + 3) * 8L));
-                        long w4 = tierSeg.get(ValueLayout.JAVA_LONG, baseOffset + ((l + 4) * 8L));
-                        long w5 = tierSeg.get(ValueLayout.JAVA_LONG, baseOffset + ((l + 5) * 8L));
-                        long w6 = tierSeg.get(ValueLayout.JAVA_LONG, baseOffset + ((l + 6) * 8L));
-                        long w7 = tierSeg.get(ValueLayout.JAVA_LONG, baseOffset + ((l + 7) * 8L));
-
-                        tierDist += Long.bitCount(bQuery[offset + l] ^ w0)
-                                  + Long.bitCount(bQuery[offset + l + 1] ^ w1)
-                                  + Long.bitCount(bQuery[offset + l + 2] ^ w2)
-                                  + Long.bitCount(bQuery[offset + l + 3] ^ w3)
-                                  + Long.bitCount(bQuery[offset + l + 4] ^ w4)
-                                  + Long.bitCount(bQuery[offset + l + 5] ^ w5)
-                                  + Long.bitCount(bQuery[offset + l + 6] ^ w6)
-                                  + Long.bitCount(bQuery[offset + l + 7] ^ w7);
-                    }
-                    for (; l < numLongs; l++) {
-                        long dbWord = tierSeg.get(ValueLayout.JAVA_LONG, baseOffset + (l * 8L));
-                        tierDist += Long.bitCount(bQuery[offset + l] ^ dbWord);
-                    }
-                } else {
-                    int tierBytes = (width + 7) / 8;
-                    long baseOffset = rowIdx * tierBytes;
-                    for (int l = 0; l < numLongs; l++) {
-                        int validBytes = Math.min(8, tierBytes - l * 8);
-                        int remBits = Math.min(64, width - (l << 6));
-                        long bitMask = (remBits == 64) ? -1L : ((1L << remBits) - 1L);
-                        long dbWord = readTierWord(tierSeg, baseOffset + (l * 8L), validBytes) & bitMask;
-                        tierDist += Long.bitCount((bQuery[offset + l] ^ dbWord) & bitMask);
-                    }
-                }
-                totalDist += tierDist;
-                if (totalDist > currentLimit) break;
-            }
-        }
-
-        if (totalDist < currentLimit) {
-            int pos = kCandidate - 1;
-            while (pos > 0 && totalDist < topDists[pos - 1]) {
-                topDists[pos] = topDists[pos - 1];
-                topRowIds[pos] = topRowIds[pos - 1];
-                pos--;
-            }
-            topDists[pos] = totalDist;
-            topRowIds[pos] = rowIdx;
-        }
     }
 
     private List<SearchResult> rerankGate3(
@@ -814,9 +714,9 @@ public class FlatIndex implements Index {
                 long rowIdx = topRowIds[cIdx];
                 double currentLimit = bestDists[k - 1];
                 double dist = computeAsymmetricL2DistanceOffHeap(zQuery, queryL2Norm, querySum, rowIdx);
-                if (dist < currentLimit) {
+                if (dist < currentLimit || (dist == currentLimit && rowIdx < bestRowIds[k - 1])) {
                     int pos = k - 1;
-                    while (pos > 0 && dist < bestDists[pos - 1]) {
+                    while (pos > 0 && (dist < bestDists[pos - 1] || (dist == bestDists[pos - 1] && rowIdx < bestRowIds[pos - 1]))) {
                         bestDists[pos] = bestDists[pos - 1];
                         bestRowIds[pos] = bestRowIds[pos - 1];
                         pos--;
@@ -837,17 +737,67 @@ public class FlatIndex implements Index {
         return queryResults;
     }
 
-    private static void insertTopCandidate(int[] topDists, long[] topRowIds, int kCandidate, int dist, long rowIdx) {
-        if (dist < topDists[kCandidate - 1]) {
-            int pos = kCandidate - 1;
-            while (pos > 0 && dist < topDists[pos - 1]) {
-                topDists[pos] = topDists[pos - 1];
-                topRowIds[pos] = topRowIds[pos - 1];
-                pos--;
-            }
-            topDists[pos] = dist;
-            topRowIds[pos] = rowIdx;
+    private float[] computeRoutingZ(float[] query, float[] uncenteredZ) {
+        if (routingMean == null) {
+            return (uncenteredZ != null) ? uncenteredZ : transformOperator.preconditionAndRotate(query);
         }
+        float[] centered = CENTERED_QUERY_SCRATCH.get();
+        if (centered == null || centered.length != dimension) {
+            centered = new float[dimension];
+            CENTERED_QUERY_SCRATCH.set(centered);
+        }
+        for (int d = 0; d < dimension; d++) {
+            centered[d] = query[d] - routingMean[d];
+        }
+        return transformOperator.preconditionAndRotate(centered);
+    }
+
+    private int candidateCount(int k) {
+        boolean hasSidecar = (fp16Segment != null || fp8Segment != null || fp4Segment != null);
+        long target;
+        if (hasSidecar) {
+            target = Math.max(600L, 60L * k);
+        } else {
+            target = Math.max(64L, 4L * k);
+        }
+        return (int) Math.min(size, target);
+    }
+
+    /// Inserts (dist, rowIdx) into a fixed-size binary max-heap where index 0 holds the worst distance.
+    private static void offerMaxHeap(int[] heapDists, long[] heapRows, int capacity, int dist, long rowIdx) {
+        if (dist >= heapDists[0]) {
+            return;
+        }
+        int idx = 0;
+        int half = capacity >>> 1;
+        while (idx < half) {
+            int child = (idx << 1) + 1;
+            int right = child + 1;
+            if (right < capacity && heapDists[right] > heapDists[child]) {
+                child = right;
+            }
+            if (dist >= heapDists[child]) {
+                break;
+            }
+            heapDists[idx] = heapDists[child];
+            heapRows[idx] = heapRows[child];
+            idx = child;
+        }
+        heapDists[idx] = dist;
+        heapRows[idx] = rowIdx;
+    }
+
+    /// Compacts non-sentinel entries to the prefix [0..count) and returns the valid candidate count.
+    private static int compactHeap(int[] heapDists, long[] heapRows, int capacity) {
+        int write = 0;
+        for (int i = 0; i < capacity; i++) {
+            if (heapDists[i] != Integer.MAX_VALUE) {
+                heapDists[write] = heapDists[i];
+                heapRows[write] = heapRows[i];
+                write++;
+            }
+        }
+        return write;
     }
 
     private record ChunkCandidates(int[] dists, long[] rowIds) {
@@ -862,78 +812,316 @@ public class FlatIndex implements Index {
         return 0;
     }
 
-    private List<SearchResult> searchSingleQueryLinear(float[] query, int activeT, int k, int kCandidate) {
+    private void scanLinearRange1BitAligned(
+            long startIdx,
+            long endIdx,
+            int activeT,
+            long[] bQuery,
+            int[] heapDists,
+            long[] heapRows,
+            int kCandidate) {
+        MemorySegment[] segs = this.tierSegments;
+        int[] longsPerTier = this.tierLongs;
+        int[] offsets = this.tierOffsets;
+
+        if (activeT == 3 && longsPerTier[0] == 1 && longsPerTier[1] == 1 && longsPerTier[2] == 2 && longsPerTier[3] == 2) {
+            MemorySegment s0 = segs[0];
+            MemorySegment s1 = segs[1];
+            MemorySegment s2 = segs[2];
+            MemorySegment s3 = segs[3];
+            long q0 = bQuery[0];
+            long q1 = bQuery[1];
+            long q2a = bQuery[2];
+            long q2b = bQuery[3];
+            long q3a = bQuery[4];
+            long q3b = bQuery[5];
+
+            for (long rowIdx = startIdx; rowIdx < endIdx; rowIdx++) {
+                int limit = heapDists[0];
+                long off8 = rowIdx << 3;
+                int dist = Long.bitCount(q0 ^ s0.get(ValueLayout.JAVA_LONG, off8));
+                if (dist >= limit) continue;
+                dist += Long.bitCount(q1 ^ s1.get(ValueLayout.JAVA_LONG, off8));
+                if (dist >= limit) continue;
+                long off16 = rowIdx << 4;
+                dist += Long.bitCount(q2a ^ s2.get(ValueLayout.JAVA_LONG, off16))
+                      + Long.bitCount(q2b ^ s2.get(ValueLayout.JAVA_LONG, off16 + 8L));
+                if (dist >= limit) continue;
+                dist += Long.bitCount(q3a ^ s3.get(ValueLayout.JAVA_LONG, off16))
+                      + Long.bitCount(q3b ^ s3.get(ValueLayout.JAVA_LONG, off16 + 8L));
+                if (dist < limit) {
+                    offerMaxHeap(heapDists, heapRows, kCandidate, dist, rowIdx);
+                }
+            }
+            return;
+        }
+
+        for (long rowIdx = startIdx; rowIdx < endIdx; rowIdx++) {
+            int limit = heapDists[0];
+            int totalDist = 0;
+            for (int tierIdx = 0; tierIdx <= activeT; tierIdx++) {
+                int numLongs = longsPerTier[tierIdx];
+                int off = offsets[tierIdx];
+                MemorySegment seg = segs[tierIdx];
+                long baseOffset = rowIdx * (numLongs * 8L);
+                for (int l = 0; l < numLongs; l++) {
+                    totalDist += Long.bitCount(bQuery[off + l] ^ seg.get(ValueLayout.JAVA_LONG, baseOffset + (l * 8L)));
+                }
+                if (totalDist >= limit) {
+                    break;
+                }
+            }
+            if (totalDist < limit) {
+                offerMaxHeap(heapDists, heapRows, kCandidate, totalDist, rowIdx);
+            }
+        }
+    }
+
+    private void scanLinearRange2BitAligned(
+            long startIdx,
+            long endIdx,
+            int activeT,
+            long[] bQuery,
+            long[] bQueryMask,
+            int[] heapDists,
+            long[] heapRows,
+            int kCandidate) {
+        MemorySegment[] segs = this.tierSegments;
+        int[] longsPerTier = this.tierLongs;
+        int[] offsets = this.tierOffsets;
+
+        for (long rowIdx = startIdx; rowIdx < endIdx; rowIdx++) {
+            int limit = heapDists[0];
+            int totalDist = 0;
+            for (int tierIdx = 0; tierIdx <= activeT; tierIdx++) {
+                int numLongs = longsPerTier[tierIdx];
+                int off = offsets[tierIdx];
+                MemorySegment seg = segs[tierIdx];
+                long baseOffset = rowIdx * (numLongs * 16L);
+                long maskBase = baseOffset + (numLongs * 8L);
+                for (int l = 0; l < numLongs; l++) {
+                    long dbSign = seg.get(ValueLayout.JAVA_LONG, baseOffset + (l * 8L));
+                    long dbMask = seg.get(ValueLayout.JAVA_LONG, maskBase + (l * 8L));
+                    long qSign = bQuery[off + l];
+                    long qMask = bQueryMask[off + l];
+                    totalDist += 4 * Long.bitCount(dbMask & qMask & (dbSign ^ qSign)) + Long.bitCount(dbMask ^ qMask);
+                }
+                if (totalDist >= limit) {
+                    break;
+                }
+            }
+            if (totalDist < limit) {
+                offerMaxHeap(heapDists, heapRows, kCandidate, totalDist, rowIdx);
+            }
+        }
+    }
+
+    private void scanLinearRange(
+            long startIdx,
+            long endIdx,
+            int activeT,
+            float[] zRoute,
+            long[] bQuery,
+            long[] bQueryMask,
+            int[] heapDists,
+            long[] heapRows,
+            int kCandidate) {
+        if (metadataSegment == null && allTiers64Aligned) {
+            if (qMode == 0) {
+                scanLinearRange1BitAligned(startIdx, endIdx, activeT, bQuery, heapDists, heapRows, kCandidate);
+                return;
+            } else if (qMode == 1) {
+                scanLinearRange2BitAligned(startIdx, endIdx, activeT, bQuery, bQueryMask, heapDists, heapRows, kCandidate);
+                return;
+            }
+        }
+        for (long rowIdx = startIdx; rowIdx < endIdx; rowIdx++) {
+            evaluateCandidateGate2Heap(rowIdx, activeT, zRoute, bQuery, bQueryMask, heapDists, heapRows, kCandidate);
+        }
+    }
+
+    private void evaluateCandidateGate2Heap(
+            long rowIdx,
+            int activeT,
+            float[] zRoute,
+            long[] bQuery,
+            long[] bQueryMask,
+            int[] heapDists,
+            long[] heapRows,
+            int kCandidate) {
+        if (metadataSegment != null && (metadataSegment.get(ValueLayout.JAVA_LONG, rowIdx * 8L) & 1L) == 1L) {
+            return;
+        }
+        int currentLimit = heapDists[0];
+        int totalDist = 0;
+
+        if (qMode == 1) {
+            for (int tierIdx = 0; tierIdx <= activeT; tierIdx++) {
+                int numLongs = tierLongs[tierIdx];
+                int width = tierSizes[tierIdx];
+                int offset = tierOffsets[tierIdx];
+                MemorySegment tierSeg = tierSegments[tierIdx];
+                int tierDist = 0;
+                if ((width & 63) == 0) {
+                    long baseOffset = rowIdx * (numLongs * 16L);
+                    for (int l = 0; l < numLongs; l++) {
+                        long dbSign = tierSeg.get(ValueLayout.JAVA_LONG, baseOffset + (l * 8L));
+                        long dbMask = tierSeg.get(ValueLayout.JAVA_LONG, baseOffset + (numLongs * 8L) + (l * 8L));
+                        long qSign = bQuery[offset + l];
+                        long qMask = bQueryMask[offset + l];
+                        tierDist += 4 * Long.bitCount(dbMask & qMask & (dbSign ^ qSign)) + Long.bitCount(dbMask ^ qMask);
+                    }
+                } else {
+                    int halfBytes = (width + 7) / 8;
+                    long baseOffset = rowIdx * (2L * halfBytes);
+                    for (int l = 0; l < numLongs; l++) {
+                        int validBytes = Math.min(8, halfBytes - l * 8);
+                        int remBits = Math.min(64, width - (l << 6));
+                        long bitMask = (remBits == 64) ? -1L : ((1L << remBits) - 1L);
+                        long dbSign = readTierWord(tierSeg, baseOffset + (l * 8L), validBytes) & bitMask;
+                        long dbMask = readTierWord(tierSeg, baseOffset + halfBytes + (l * 8L), validBytes) & bitMask;
+                        long qSign = bQuery[offset + l] & bitMask;
+                        long qMask = bQueryMask[offset + l] & bitMask;
+                        tierDist += 4 * Long.bitCount(dbMask & qMask & (dbSign ^ qSign)) + Long.bitCount(dbMask ^ qMask);
+                    }
+                }
+                totalDist += tierDist;
+                if (totalDist >= currentLimit) {
+                    return;
+                }
+            }
+        } else if (qMode == 2) {
+            float[] dbFloat = DB_FLOAT_SCRATCH.get();
+            if (dbFloat == null || dbFloat.length < dimension) {
+                dbFloat = new float[dimension];
+                DB_FLOAT_SCRATCH.set(dbFloat);
+            }
+            int dimOffset = 0;
+            for (int tierIdx = 0; tierIdx < numTiers; tierIdx++) {
+                int width = tierSizes[tierIdx];
+                long baseOffset = rowIdx * (width * 4L);
+                MemorySegment.copy(tierSegments[tierIdx], ValueLayout.JAVA_FLOAT, baseOffset, dbFloat, dimOffset, width);
+                dimOffset += width;
+            }
+            totalDist = (int) (transformOperator.computeL2Float(zRoute, dbFloat) * 1000f);
+        } else {
+            for (int tierIdx = 0; tierIdx <= activeT; tierIdx++) {
+                int numLongs = tierLongs[tierIdx];
+                int width = tierSizes[tierIdx];
+                int offset = tierOffsets[tierIdx];
+                MemorySegment tierSeg = tierSegments[tierIdx];
+                int tierDist = 0;
+                if ((width & 63) == 0) {
+                    long baseOffset = rowIdx * (numLongs * 8L);
+                    for (int l = 0; l < numLongs; l++) {
+                        long dbWord = tierSeg.get(ValueLayout.JAVA_LONG, baseOffset + (l * 8L));
+                        tierDist += Long.bitCount(bQuery[offset + l] ^ dbWord);
+                    }
+                } else {
+                    int tierBytes = (width + 7) / 8;
+                    long baseOffset = rowIdx * tierBytes;
+                    for (int l = 0; l < numLongs; l++) {
+                        int validBytes = Math.min(8, tierBytes - l * 8);
+                        int remBits = Math.min(64, width - (l << 6));
+                        long bitMask = (remBits == 64) ? -1L : ((1L << remBits) - 1L);
+                        long dbWord = readTierWord(tierSeg, baseOffset + (l * 8L), validBytes) & bitMask;
+                        tierDist += Long.bitCount((bQuery[offset + l] ^ dbWord) & bitMask);
+                    }
+                }
+                totalDist += tierDist;
+                if (totalDist >= currentLimit) {
+                    return;
+                }
+            }
+        }
+
+        if (totalDist < currentLimit) {
+            offerMaxHeap(heapDists, heapRows, kCandidate, totalDist, rowIdx);
+        }
+    }
+
+    private List<SearchResult> searchSingleQueryLinear(float[] query, int activeT, int k, int kCandidate, boolean parallelize) {
         if (kCandidate <= 0 || size == 0) {
             return List.of();
         }
         float[] zQuery = transformOperator.preconditionAndRotate(query);
+        float[] zRoute = computeRoutingZ(query, zQuery);
         long[] bQuery = null;
         long[] bQueryMask = null;
         if (qMode == 1) {
-            float qThreshold = TransformOperator.calculatePercentileThreshold(zQuery, 0.20f);
-            long[][] packed = transformOperator.quantize2Bit(zQuery, qThreshold);
+            float qThreshold = TransformOperator.calculatePercentileThreshold(zRoute, 0.20f);
+            long[][] packed = transformOperator.quantize2Bit(zRoute, qThreshold);
             bQuery = packQueryByTiers(packed[0]);
             bQueryMask = packQueryByTiers(packed[1]);
         } else if (qMode == 0) {
-            bQuery = packQueryByTiers(transformOperator.quantize1Bit(zQuery));
+            bQuery = packQueryByTiers(transformOperator.quantize1Bit(zRoute));
         }
 
-        int[] topDists = new int[kCandidate];
-        long[] topRowIds = new long[kCandidate];
-        Arrays.fill(topDists, Integer.MAX_VALUE);
+        int[] heapDists = new int[kCandidate];
+        long[] heapRows = new long[kCandidate];
+        Arrays.fill(heapDists, Integer.MAX_VALUE);
 
-        if (size > chunkSize) {
-            long currentChunk = chunkSize;
-            int numChunks = (int) ((size + currentChunk - 1) / currentChunk);
+        if (parallelize && size > 4096) {
+            long targetChunk = Math.max(4096L, Math.min(chunkSize, (size + (numWorkers * 2L) - 1L) / (numWorkers * 2L)));
+            int numChunks = (int) ((size + targetChunk - 1L) / targetChunk);
             final long[] finalBQuery = bQuery;
             final long[] finalBQueryMask = bQueryMask;
 
             List<ChunkCandidates> partialResults = IntStream.range(0, numChunks).parallel().mapToObj(c -> {
-                long startIdx = c * currentChunk;
-                long endIdx = Math.min(startIdx + currentChunk, size);
+                long startIdx = c * targetChunk;
+                long endIdx = Math.min(startIdx + targetChunk, size);
                 int[] localDists = new int[kCandidate];
-                long[] localRowIds = new long[kCandidate];
+                long[] localRows = new long[kCandidate];
                 Arrays.fill(localDists, Integer.MAX_VALUE);
-                for (long rowIdx = startIdx; rowIdx < endIdx; rowIdx++) {
-                    evaluateCandidateGate2(rowIdx, activeT, zQuery, finalBQuery, finalBQueryMask, localDists, localRowIds, kCandidate);
-                }
-                return new ChunkCandidates(localDists, localRowIds);
+                scanLinearRange(startIdx, endIdx, activeT, zRoute, finalBQuery, finalBQueryMask, localDists, localRows, kCandidate);
+                return new ChunkCandidates(localDists, localRows);
             }).toList();
 
             for (ChunkCandidates chunk : partialResults) {
-                for (int i = 0; i < kCandidate && chunk.dists()[i] != Integer.MAX_VALUE; i++) {
-                    insertTopCandidate(topDists, topRowIds, kCandidate, chunk.dists()[i], chunk.rowIds()[i]);
+                int[] cd = chunk.dists();
+                long[] cr = chunk.rowIds();
+                for (int i = 0; i < kCandidate; i++) {
+                    int d = cd[i];
+                    if (d != Integer.MAX_VALUE) {
+                        offerMaxHeap(heapDists, heapRows, kCandidate, d, cr[i]);
+                    }
                 }
             }
         } else {
-            for (long rowIdx = 0; rowIdx < size; rowIdx++) {
-                evaluateCandidateGate2(rowIdx, activeT, zQuery, bQuery, bQueryMask, topDists, topRowIds, kCandidate);
-            }
+            scanLinearRange(0, size, activeT, zRoute, bQuery, bQueryMask, heapDists, heapRows, kCandidate);
         }
 
-        int validCandidates = 0;
-        while (validCandidates < kCandidate && topDists[validCandidates] != Integer.MAX_VALUE) {
-            validCandidates++;
+        int validCandidates = compactHeap(heapDists, heapRows, kCandidate);
+        if (qMode == 2 && validCandidates > 1) {
+            // qMode=2 bypasses sidecar reranking, so sort compacted candidates ascending by distance
+            Integer[] order = new Integer[validCandidates];
+            for (int i = 0; i < validCandidates; i++) order[i] = i;
+            Arrays.sort(order, (a, b) -> Integer.compare(heapDists[a], heapDists[b]));
+            int[] sortedDists = new int[validCandidates];
+            long[] sortedRows = new long[validCandidates];
+            for (int i = 0; i < validCandidates; i++) {
+                sortedDists[i] = heapDists[order[i]];
+                sortedRows[i] = heapRows[order[i]];
+            }
+            return rerankGate3(query, zQuery, sortedDists, sortedRows, validCandidates, k);
         }
-        return rerankGate3(query, zQuery, topDists, topRowIds, validCandidates, k);
+        return rerankGate3(query, zQuery, heapDists, heapRows, validCandidates, k);
     }
 
     @SuppressWarnings("unchecked")
     private List<SearchResult>[] searchLinearScanParallel(float[][] queries, int k) {
         int numQueries = queries.length;
         int activeT = activeTierIndex();
-        int kCandidate = (int) Math.min(size, (fp16Segment != null || fp8Segment != null || fp4Segment != null)
-                ? Math.max(100, 20 * k)
-                : Math.max(50, 3 * k));
+        int kCandidate = candidateCount(k);
 
         List<SearchResult>[] finalResults = new List[numQueries];
         if (numQueries == 1) {
-            finalResults[0] = searchSingleQueryLinear(queries[0], activeT, k, kCandidate);
+            finalResults[0] = searchSingleQueryLinear(queries[0], activeT, k, kCandidate, true);
             return finalResults;
         }
 
         IntStream.range(0, numQueries).parallel().forEach(q ->
-                finalResults[q] = searchSingleQueryLinear(queries[q], activeT, k, kCandidate));
+                finalResults[q] = searchSingleQueryLinear(queries[q], activeT, k, kCandidate, false));
         return finalResults;
     }
 
@@ -943,29 +1131,23 @@ public class FlatIndex implements Index {
         int numQueries = queries.length;
         List<SearchResult>[] finalResults = new List[numQueries];
 
-        int tVal = 0;
-        for (int i = 0; i < numTiers; i++) {
-            if (cumulativeEnergy[i] >= targetEnergyBudget) {
-                tVal = i;
-                break;
-            }
-        }
-        final int activeT = tVal;
-
-        int kCandidate = (int) Math.min(size, (fp16Segment != null || fp8Segment != null || fp4Segment != null)
-                ? Math.max(300, 30 * k)
-                : Math.max(64, 4 * k));
+        final int activeT = activeTierIndex();
+        final int kCandidate = candidateCount(k);
+        final int minHamming1Buckets = 16;
+        final int maxGate0Candidates = (int) Math.min(size, Math.max((long) kCandidate * 40L, size / 8L));
+        final int pass3Target = (int) Math.min(size, (long) kCandidate * 4L);
 
         IntStream.range(0, numQueries).parallel().forEach(q -> {
             float[] query = queries[q];
             float[] zQuery = transformOperator.preconditionAndRotate(query);
+            float[] zRoute = computeRoutingZ(query, zQuery);
 
             long[] bQuery;
             long[] bQueryMask = null;
             int[] queryChunkKeys = new int[4];
             if (qMode == 1) { // 2-bit QJL
-                float qThreshold = TransformOperator.calculatePercentileThreshold(zQuery, 0.20f);
-                long[][] packed = transformOperator.quantize2Bit(zQuery, qThreshold);
+                float qThreshold = TransformOperator.calculatePercentileThreshold(zRoute, 0.20f);
+                long[][] packed = transformOperator.quantize2Bit(zRoute, qThreshold);
                 long w0 = packed[0][0];
                 queryChunkKeys[0] = (int) (w0 & 0xFFL);
                 queryChunkKeys[1] = (int) ((w0 >> 8) & 0xFFL);
@@ -974,7 +1156,7 @@ public class FlatIndex implements Index {
                 bQuery = packQueryByTiers(packed[0]);
                 bQueryMask = packQueryByTiers(packed[1]);
             } else if (qMode == 0) { // 1-bit
-                long[] rawPacked = transformOperator.quantize1Bit(zQuery);
+                long[] rawPacked = transformOperator.quantize1Bit(zRoute);
                 long w0 = rawPacked[0];
                 queryChunkKeys[0] = (int) (w0 & 0xFFL);
                 queryChunkKeys[1] = (int) ((w0 >> 8) & 0xFFL);
@@ -985,7 +1167,7 @@ public class FlatIndex implements Index {
                 bQuery = null;
                 int k32 = 0;
                 for (int bit = 0; bit < Math.min(32, dimension); bit++) {
-                    if (zQuery[bit] >= 0.0f) {
+                    if (zRoute[bit] >= 0.0f) {
                         k32 |= (1 << bit);
                     }
                 }
@@ -995,9 +1177,9 @@ public class FlatIndex implements Index {
                 queryChunkKeys[3] = ((k32 >> 24) & 0xFF);
             }
 
-            int[] topDists = new int[kCandidate];
-            long[] topRowIds = new long[kCandidate];
-            Arrays.fill(topDists, Integer.MAX_VALUE);
+            int[] heapDists = new int[kCandidate];
+            long[] heapRows = new long[kCandidate];
+            Arrays.fill(heapDists, Integer.MAX_VALUE);
 
             int visitedWords = (int) ((size + 63) >>> 6);
             long[] visited = VISITED_SCRATCH.get();
@@ -1008,7 +1190,6 @@ public class FlatIndex implements Index {
                 Arrays.fill(visited, 0, visitedWords, 0L);
             }
 
-            int targetGather = (int) Math.min(size, Math.max(kCandidate * 4, 1024));
             int gatheredCount = 0;
 
             // Pass 1: Exact matches across all 4 chunks (4 buckets total)
@@ -1026,60 +1207,72 @@ public class FlatIndex implements Index {
                     if ((visited[wordIdx] & mask) != 0) continue;
                     visited[wordIdx] |= mask;
                     gatheredCount++;
-                    evaluateCandidateGate2(rowIdxInt & 0xFFFFFFFFL, activeT, zQuery, bQuery, bQueryMask, topDists, topRowIds, kCandidate);
+                    evaluateCandidateGate2Heap(rowIdxInt & 0xFFFFFFFFL, activeT, zRoute, bQuery, bQueryMask, heapDists, heapRows, kCandidate);
                 }
             }
 
-            // Sort bit indices [0..7] within each chunk by ascending margin |zQuery[c*8 + bit]|
-            int[][] sortedBits = new int[4][8];
-            for (int c = 0; c < 4; c++) {
-                for (int b = 0; b < 8; b++) {
-                    sortedBits[c][b] = b;
+            // Rank all 32 prefix bits globally by ascending margin |zRoute[d]|
+            int prefixDims = Math.min(32, dimension);
+            int[] globalBits = new int[prefixDims];
+            for (int d = 0; d < prefixDims; d++) {
+                globalBits[d] = d;
+            }
+            for (int i = 1; i < prefixDims; i++) {
+                int keyDim = globalBits[i];
+                float keyMargin = Math.abs(zRoute[keyDim]);
+                int j = i - 1;
+                while (j >= 0 && Math.abs(zRoute[globalBits[j]]) > keyMargin) {
+                    globalBits[j + 1] = globalBits[j];
+                    j--;
                 }
-                int baseDim = c * 8;
-                for (int i = 1; i < 8; i++) {
-                    int keyBit = sortedBits[c][i];
-                    float keyMargin = (baseDim + keyBit < dimension) ? Math.abs(zQuery[baseDim + keyBit]) : Float.MAX_VALUE;
-                    int j = i - 1;
-                    while (j >= 0) {
-                        int prevBit = sortedBits[c][j];
-                        float prevMargin = (baseDim + prevBit < dimension) ? Math.abs(zQuery[baseDim + prevBit]) : Float.MAX_VALUE;
-                        if (prevMargin <= keyMargin) break;
-                        sortedBits[c][j + 1] = prevBit;
-                        j--;
+                globalBits[j + 1] = keyDim;
+            }
+
+            // Pass 2: Always probe at least minHamming1Buckets lowest-margin Hamming-1 buckets (unless maxGate0Candidates reached)
+            int probes = Math.min(minHamming1Buckets, prefixDims);
+            for (int idx = 0; idx < probes && gatheredCount < maxGate0Candidates; idx++) {
+                int d = globalBits[idx];
+                int c = d >>> 3;
+                int bit = d & 7;
+                int bKey = queryChunkKeys[c] ^ (1 << bit);
+                long chunkOffBase = c * (256L + 1L) * 4L;
+                long chunkPostBase = (long) c * size * 4L;
+                int start = prefixOffsetsSegment.get(ValueLayout.JAVA_INT_UNALIGNED, chunkOffBase + (bKey * 4L));
+                int end = prefixOffsetsSegment.get(ValueLayout.JAVA_INT_UNALIGNED, chunkOffBase + ((bKey + 1) * 4L));
+                for (int p = start; p < end; p++) {
+                    int rowIdxInt = prefixPostingsSegment.get(ValueLayout.JAVA_INT_UNALIGNED, chunkPostBase + (p * 4L));
+                    if (rowIdxInt < 0 || rowIdxInt >= size) continue;
+                    int wordIdx = rowIdxInt >>> 6;
+                    long mask = 1L << (rowIdxInt & 63);
+                    if ((visited[wordIdx] & mask) != 0) continue;
+                    visited[wordIdx] |= mask;
+                    gatheredCount++;
+                    evaluateCandidateGate2Heap(rowIdxInt & 0xFFFFFFFFL, activeT, zRoute, bQuery, bQueryMask, heapDists, heapRows, kCandidate);
+                }
+            }
+
+            // Pass 3: Hamming-2 neighbor buckets if still undersaturated below pass3Target
+            if (gatheredCount < pass3Target) {
+                int[][] sortedBits = new int[4][8];
+                for (int c = 0; c < 4; c++) {
+                    for (int b = 0; b < 8; b++) {
+                        sortedBits[c][b] = b;
                     }
-                    sortedBits[c][j + 1] = keyBit;
-                }
-            }
-
-            // Pass 2: Query-directed Hamming-1 neighbor buckets ordered by lowest margin across all 4 chunks
-            if (gatheredCount < targetGather) {
-                outerPass2:
-                for (int rank = 0; rank < 8; rank++) {
-                    for (int c = 0; c < 4; c++) {
-                        int bit = sortedBits[c][rank];
-                        int bKey = queryChunkKeys[c] ^ (1 << bit);
-                        long chunkOffBase = c * (256L + 1L) * 4L;
-                        long chunkPostBase = (long) c * size * 4L;
-                        int start = prefixOffsetsSegment.get(ValueLayout.JAVA_INT_UNALIGNED, chunkOffBase + (bKey * 4L));
-                        int end = prefixOffsetsSegment.get(ValueLayout.JAVA_INT_UNALIGNED, chunkOffBase + ((bKey + 1) * 4L));
-                        for (int p = start; p < end; p++) {
-                            int rowIdxInt = prefixPostingsSegment.get(ValueLayout.JAVA_INT_UNALIGNED, chunkPostBase + (p * 4L));
-                            if (rowIdxInt < 0 || rowIdxInt >= size) continue;
-                            int wordIdx = rowIdxInt >>> 6;
-                            long mask = 1L << (rowIdxInt & 63);
-                            if ((visited[wordIdx] & mask) != 0) continue;
-                            visited[wordIdx] |= mask;
-                            gatheredCount++;
-                            evaluateCandidateGate2(rowIdxInt & 0xFFFFFFFFL, activeT, zQuery, bQuery, bQueryMask, topDists, topRowIds, kCandidate);
+                    int baseDim = c * 8;
+                    for (int i = 1; i < 8; i++) {
+                        int keyBit = sortedBits[c][i];
+                        float keyMargin = (baseDim + keyBit < dimension) ? Math.abs(zRoute[baseDim + keyBit]) : Float.MAX_VALUE;
+                        int j = i - 1;
+                        while (j >= 0) {
+                            int prevBit = sortedBits[c][j];
+                            float prevMargin = (baseDim + prevBit < dimension) ? Math.abs(zRoute[baseDim + prevBit]) : Float.MAX_VALUE;
+                            if (prevMargin <= keyMargin) break;
+                            sortedBits[c][j + 1] = prevBit;
+                            j--;
                         }
-                        if (gatheredCount >= targetGather) break outerPass2;
+                        sortedBits[c][j + 1] = keyBit;
                     }
                 }
-            }
-
-            // Pass 3: Query-directed Hamming-2 neighbor buckets across all 4 chunks if still undersaturated
-            if (gatheredCount < kCandidate * 2) {
                 outerPass3:
                 for (int r1 = 0; r1 < 8; r1++) {
                     for (int r2 = r1 + 1; r2 < 8; r2++) {
@@ -1099,29 +1292,26 @@ public class FlatIndex implements Index {
                                 if ((visited[wordIdx] & mask) != 0) continue;
                                 visited[wordIdx] |= mask;
                                 gatheredCount++;
-                                evaluateCandidateGate2(rowIdxInt & 0xFFFFFFFFL, activeT, zQuery, bQuery, bQueryMask, topDists, topRowIds, kCandidate);
+                                evaluateCandidateGate2Heap(rowIdxInt & 0xFFFFFFFFL, activeT, zRoute, bQuery, bQueryMask, heapDists, heapRows, kCandidate);
                             }
-                            if (gatheredCount >= kCandidate * 2) break outerPass3;
+                            if (gatheredCount >= pass3Target) break outerPass3;
                         }
                     }
                 }
             }
 
-            int validCandidates = 0;
-            while (validCandidates < kCandidate && topDists[validCandidates] != Integer.MAX_VALUE) {
-                validCandidates++;
-            }
+            int validCandidates = compactHeap(heapDists, heapRows, kCandidate);
 
             if (validCandidates == 0) {
                 int limit = (int) Math.min(size, kCandidate);
                 for (int i = 0; i < limit; i++) {
-                    topRowIds[i] = i;
-                    topDists[i] = 0;
+                    heapRows[i] = i;
+                    heapDists[i] = 0;
                 }
                 validCandidates = limit;
             }
 
-            finalResults[q] = rerankGate3(query, zQuery, topDists, topRowIds, validCandidates, k);
+            finalResults[q] = rerankGate3(query, zQuery, heapDists, heapRows, validCandidates, k);
         });
 
         return finalResults;
@@ -1289,7 +1479,7 @@ public class FlatIndex implements Index {
         long[][] bQueries = new long[numQueries][];
         long[][] bQueriesMask = new long[numQueries][];
         for (int q = 0; q < numQueries; q++) {
-            float[] z = transformOperator.preconditionAndRotate(queries[q]);
+            float[] z = computeRoutingZ(queries[q], null);
             if (qMode == 1) {
                 float qThreshold = TransformOperator.calculatePercentileThreshold(z, 0.20f);
                 long[][] packed = transformOperator.quantize2Bit(z, qThreshold);
@@ -1521,7 +1711,8 @@ public class FlatIndex implements Index {
                 .order(ByteOrder.nativeOrder());
         for (int q = 0; q < numQueries; q++) {
             zQueries[q] = transformOperator.preconditionAndRotate(queries[q]);
-            long[] bQuery = packQueryByTiers(transformOperator.quantize1Bit(zQueries[q]));
+            float[] zRoute = computeRoutingZ(queries[q], zQueries[q]);
+            long[] bQuery = packQueryByTiers(transformOperator.quantize1Bit(zRoute));
             for (long word : bQuery) {
                 queryBuffer.putLong(word);
             }
@@ -1556,29 +1747,24 @@ public class FlatIndex implements Index {
                 return batchSearch(queries, k);
             }
 
-            int kCandidate = (int) Math.min(size, (fp16Segment != null || fp8Segment != null || fp4Segment != null)
-                    ? Math.max(100, 20 * k)
-                    : Math.max(50, 3 * k));
+            int kCandidate = candidateCount(k);
 
             List<SearchResult>[] results = new List[numQueries];
             for (int q = 0; q < numQueries; q++) {
-                int[] topDists = new int[kCandidate];
-                long[] topRowIds = new long[kCandidate];
-                Arrays.fill(topDists, Integer.MAX_VALUE);
+                int[] heapDists = new int[kCandidate];
+                long[] heapRows = new long[kCandidate];
+                Arrays.fill(heapDists, Integer.MAX_VALUE);
 
                 for (int rowIdx = 0; rowIdx < dbCount; rowIdx++) {
                     if (metadataSegment != null && (metadataSegment.get(ValueLayout.JAVA_LONG, rowIdx * 8L) & 1L) == 1L) {
                         continue;
                     }
                     int dist = distanceBuffer.getInt((rowIdx * numQueries + q) * Integer.BYTES);
-                    insertTopCandidate(topDists, topRowIds, kCandidate, dist, rowIdx);
+                    offerMaxHeap(heapDists, heapRows, kCandidate, dist, rowIdx);
                 }
 
-                int validCandidates = 0;
-                while (validCandidates < kCandidate && topDists[validCandidates] != Integer.MAX_VALUE) {
-                    validCandidates++;
-                }
-                results[q] = rerankGate3(queries[q], zQueries[q], topDists, topRowIds, validCandidates, k);
+                int validCandidates = compactHeap(heapDists, heapRows, kCandidate);
+                results[q] = rerankGate3(queries[q], zQueries[q], heapDists, heapRows, validCandidates, k);
             }
             return results;
         } finally {
@@ -1616,7 +1802,7 @@ public class FlatIndex implements Index {
         ByteBuffer queryBuffer = ByteBuffer.allocateDirect(Math.toIntExact(queriesBytes))
                 .order(ByteOrder.nativeOrder());
         for (float[] query : queries) {
-            float[] z = transformOperator.preconditionAndRotate(query);
+            float[] z = computeRoutingZ(query, null);
             long[] bQuery = packQueryByTiers(transformOperator.quantize1Bit(z));
             for (long word : bQuery) {
                 queryBuffer.putLong(word);

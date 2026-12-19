@@ -123,7 +123,7 @@ Detailed architectural guides, mathematical specifications, and C-API references
 - **[Mathematical Foundations](docs/math_theory.md):** Isometric transforms, Kronecker composite-dimension proofs, sub-Gaussian energy flattening, MIH collision bounds, and Gate 3 early cutoff.
 - **[C-API Reference & Runtime Configuration](docs/c_api_reference.md):** Complete C-ABI entry points (`pithos.h`), FFI mappings, sidecar configuration, and FPGA/DMA co-design interfaces.
 - **[CUDA GPU Acceleration Guide](docs/cuda_integration.md):** CUDA kernels (`pithos_kernels.h`), host-device wrappers (`pithos_cuda.h`), and Docker build setup.
-- **[Release Notes](docs/release_notes.md):** Detailed changelog through Pithos v2.2.6.
+- **[Release Notes](docs/release_notes.md):** Detailed changelog through Pithos v2.2.7.
 
 ---
 

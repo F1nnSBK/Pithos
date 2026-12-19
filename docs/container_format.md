@@ -74,7 +74,7 @@ graph LR
    * Gate 0 Multi-Index Hashing (MIH) inverted CSR index partitioning the first 32 bits of the binarized vector into `4` independent 8-bit sub-tables (`256` buckets each).
    * **Bucket Offsets:** `4 * (256 + 1) = 1,028` `int32` elements (`4,112` bytes total).
    * **Postings Slice:** $4 \times N \times 4$ bytes (`int32` vector row indices across the 4 chunk tables).
-   * Evaluates exact buckets and 1-bit Hamming neighbor buckets during Gate 0 pruning.
+   * Activates by default at $N \ge 500{,}000$ (`FlatIndex.DEFAULT_PREFIX_ROUTING_MIN_SIZE`, configurable via `setPrefixRoutingMinSize`), probing exact buckets and globally margin-ranked 1-bit Hamming neighbor buckets (`minHamming1Buckets = 16`).
 
 5. **Section 5: Generic Metadata Payload (`SECTION_METADATA`)**
    * Schema-agnostic storage for external attributes, documents, or tabular rows.
@@ -85,7 +85,7 @@ graph LR
 
 ### Table of Contents (TOC JSON Directory)
 
-Located at `toc_offset`, the self-describing directory provides section metadata (including the sidecar coordinate space) and an arbitrary user-defined metadata dictionary:
+Located at `toc_offset`, the self-describing directory provides section metadata (including the sidecar coordinate space), an optional decoupled `"routing_mean"` vector (length $D$, used to mean-center binary tiers and MIH routing keys while keeping Gate-3 precision sidecars uncentered; omitted in legacy v2 containers for full backward compatibility), and an arbitrary user-defined metadata dictionary:
 
 ```json
 {
@@ -99,6 +99,7 @@ Located at `toc_offset`, the self-describing directory provides section metadata
     "prefix_table": { "offset": 15200128, "length": 1604160, "num_chunks": 4, "num_buckets_per_chunk": 256, "format": "mih_csr_4x8" },
     "metadata": { "offset": 16804288, "length": 450000, "format": "jsonl" }
   },
+  "routing_mean": [0.0124, -0.0081, "... (D floats, optional)"],
   "user_metadata": {
     "collection": "multimodal_satellite_embeddings",
     "model": "vit-huge-patch14",

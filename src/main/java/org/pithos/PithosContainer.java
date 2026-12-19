@@ -120,6 +120,44 @@ public final class PithosContainer {
         return new Section(offset, length, format);
     }
 
+    /// Extracts optional decoupled corpus mean vector used for binary routing from TOC JSON.
+    public static float[] extractRoutingMean(String tocJson, int expectedDimension) throws IOException {
+        if (tocJson == null) {
+            return null;
+        }
+        int keyIdx = tocJson.indexOf("\"routing_mean\"");
+        if (keyIdx < 0) {
+            return null;
+        }
+        int arrStart = tocJson.indexOf('[', keyIdx);
+        int arrEnd = arrStart >= 0 ? tocJson.indexOf(']', arrStart + 1) : -1;
+        if (arrStart < 0 || arrEnd < 0) {
+            throw new IOException("Malformed routing_mean array in container TOC");
+        }
+        String body = tocJson.substring(arrStart + 1, arrEnd).trim();
+        if (body.isEmpty()) {
+            throw new IOException("Empty routing_mean array in container TOC");
+        }
+        String[] parts = body.split(",");
+        if (parts.length != expectedDimension) {
+            throw new IOException("routing_mean dimension mismatch: expected " + expectedDimension + ", found " + parts.length);
+        }
+        float[] mean = new float[expectedDimension];
+        for (int i = 0; i < expectedDimension; i++) {
+            float val;
+            try {
+                val = Float.parseFloat(parts[i].trim());
+            } catch (NumberFormatException e) {
+                throw new IOException("Invalid float in routing_mean at index " + i, e);
+            }
+            if (!Float.isFinite(val)) {
+                throw new IOException("Non-finite float in routing_mean at index " + i);
+            }
+            mean[i] = val;
+        }
+        return mean;
+    }
+
     private static long extractLongField(String json, String key) {
         int idx = json.indexOf("\"" + key + "\"");
         if (idx < 0) return 0;
@@ -389,6 +427,28 @@ public final class PithosContainer {
             currentOffset = align64(currentOffset + metadataLength);
         }
 
+        // Compute decoupled corpus mean for binary routing when a precision sidecar handles Gate 3
+        final float[] routingMean;
+        if (qMode != 2 && sidecarMode != VectorDb.SIDECAR_NONE && numVectors >= 2) {
+            double[] sum = new double[dimension];
+            for (int i = 0; i < (int) numVectors; i++) {
+                float[] v = records.get(i).vector();
+                if (v == null || v.length != dimension) {
+                    throw new IllegalArgumentException("Record vector length must match dimension " + dimension);
+                }
+                for (int d = 0; d < dimension; d++) {
+                    sum[d] += v[d];
+                }
+            }
+            routingMean = new float[dimension];
+            double invN = 1.0 / (double) numVectors;
+            for (int d = 0; d < dimension; d++) {
+                routingMean[d] = (float) (sum[d] * invN);
+            }
+        } else {
+            routingMean = null;
+        }
+
         // Build Table of Contents (TOC) JSON
         String sidecarSpace = (sidecarMode == VectorDb.SIDECAR_FP8 || sidecarMode == VectorDb.SIDECAR_FP4) ? "wht" : "raw";
         StringBuilder tocBuilder = new StringBuilder();
@@ -408,6 +468,16 @@ public final class PithosContainer {
         tocBuilder.append("    \"metadata\": { \"offset\": ").append(metadataOffset).append(", \"length\": ").append(metadataLength)
                 .append(", \"format\": \"").append(metaFormat).append("\" }\n");
         tocBuilder.append("  },\n");
+        if (routingMean != null) {
+            tocBuilder.append("  \"routing_mean\": [");
+            for (int d = 0; d < dimension; d++) {
+                if (d > 0) {
+                    tocBuilder.append(',');
+                }
+                tocBuilder.append(Float.toString(routingMean[d]));
+            }
+            tocBuilder.append("],\n");
+        }
         tocBuilder.append("  \"user_metadata\": ").append((userMetadataJson != null && !userMetadataJson.isBlank()) ? userMetadataJson : "{}").append("\n");
         tocBuilder.append("}");
 
@@ -465,11 +535,21 @@ public final class PithosContainer {
             java.util.stream.IntStream.range(0, (int) numVectors).parallel().forEach(i -> {
                 VectorRecord rec = records.get(i);
                 float[] rawVec = rec.vector();
-                float[] z = transformer.preconditionAndRotate(rawVec);
+                float[] zSidecar = transformer.preconditionAndRotate(rawVec);
+                float[] zRoute;
+                if (routingMean != null) {
+                    float[] centered = new float[dimension];
+                    for (int d = 0; d < dimension; d++) {
+                        centered[d] = rawVec[d] - routingMean[d];
+                    }
+                    zRoute = transformer.preconditionAndRotate(centered);
+                } else {
+                    zRoute = zSidecar;
+                }
                 int[] keys = new int[4];
                 if (qMode == 1) { // 2-bit QJL Residuals
-                    float threshold = TransformOperator.calculatePercentileThreshold(z, 0.20f);
-                    long[][] packed = transformer.quantize2Bit(z, threshold);
+                    float threshold = TransformOperator.calculatePercentileThreshold(zRoute, 0.20f);
+                    long[][] packed = transformer.quantize2Bit(zRoute, threshold);
                     long[] signPacked = packed[0];
                     long[] maskPacked = packed[1];
                     long w0 = signPacked[0];
@@ -495,7 +575,7 @@ public final class PithosContainer {
                 } else if (qMode == 2) { // Float-Hybrid raw float32
                     int k32 = 0;
                     for (int j = 0; j < Math.min(32, dimension); j++) {
-                        if (z[j] >= 0.0f) {
+                        if (zSidecar[j] >= 0.0f) {
                             k32 |= (1 << j);
                         }
                     }
@@ -509,12 +589,12 @@ public final class PithosContainer {
                         int width = tierWidths[k];
                         long baseOffset = tierOffsets[k] + ((long) i * width * 4L);
                         for (int l = 0; l < width; l++) {
-                            int raw = Float.floatToRawIntBits(z[startDim + l]);
+                            int raw = Float.floatToRawIntBits(zSidecar[startDim + l]);
                             mapped.set(ValueLayout.JAVA_INT_UNALIGNED, baseOffset + (l * 4L), raw);
                         }
                     }
                 } else { // 1-bit default
-                    long[] packed = transformer.quantize1Bit(z);
+                    long[] packed = transformer.quantize1Bit(zRoute);
                     long w0 = packed[0];
                     keys[0] = (int) (w0 & 0xFFL);
                     keys[1] = (int) ((w0 >> 8) & 0xFFL);
@@ -538,7 +618,7 @@ public final class PithosContainer {
                     chunkBucketKeys[c][i] = keys[c];
                 }
 
-                // Write Precision Sidecar directly in the same parallel pass (FP8 and FP4 in rotated WHT space z)
+                // Write Precision Sidecar in uncentered space so Gate 3 preserves original metric geometry
                 if (sidecarMode == VectorDb.SIDECAR_FP16) {
                     long rowOffset = sidecarOffset + ((long) i * dimension * 2L);
                     for (int d = 0; d < dimension; d++) {
@@ -548,7 +628,7 @@ public final class PithosContainer {
                 } else if (sidecarMode == VectorDb.SIDECAR_FP8) {
                     long rowOffset = sidecarOffset + ((long) i * dimension);
                     for (int d = 0; d < dimension; d++) {
-                        byte fp8 = VectorDb.encodeFP8_E4M3(z[d]);
+                        byte fp8 = VectorDb.encodeFP8_E4M3(zSidecar[d]);
                         mapped.set(ValueLayout.JAVA_BYTE, rowOffset + d, fp8);
                     }
                 } else if (sidecarMode == VectorDb.SIDECAR_FP4) {
@@ -562,7 +642,7 @@ public final class PithosContainer {
                         for (int j = 0; j < blockSize; j++) {
                             int dimIdx = blockStart + j;
                             if (dimIdx < dimension) {
-                                float abs = Math.abs(z[dimIdx]);
+                                float abs = Math.abs(zSidecar[dimIdx]);
                                 if (abs > maxAbs) maxAbs = abs;
                             }
                         }
@@ -575,8 +655,8 @@ public final class PithosContainer {
                         for (int j = 0; j < 8; j++) {
                             int d0 = blockStart + j * 2;
                             int d1 = blockStart + j * 2 + 1;
-                            float v0 = (d0 < dimension) ? z[d0] * invScale : 0.0f;
-                            float v1 = (d1 < dimension) ? z[d1] * invScale : 0.0f;
+                            float v0 = (d0 < dimension) ? zSidecar[d0] * invScale : 0.0f;
+                            float v1 = (d1 < dimension) ? zSidecar[d1] * invScale : 0.0f;
                             byte n0 = VectorDb.encodeFP4_E2M1_Nibble(v0);
                             byte n1 = VectorDb.encodeFP4_E2M1_Nibble(v1);
                             byte packed = (byte) ((n1 << 4) | (n0 & 0xF));

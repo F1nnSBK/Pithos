@@ -98,24 +98,24 @@ All database columns matching tiers $k > \mathcal{T}(S,\tau)$ are bypassed durin
 
 Query vectors cascade through four hardware-aligned evaluation gates:
 
-### Gate 0: 4x8-Bit Multi-Index Hashing (MIH) CSR
-- Partitions the first 64-bit word of the binarized vector into four independent 8-bit sub-words.
-- Evaluates direct-mapped inverted CSR posting lists across exact buckets and 1-bit Hamming neighbors.
-- Prunes $98.5\%$ to $99.2\%$ of the database in $O(1)$ sub-microsecond time.
-- Fully backward-compatible: falls back gracefully to parallel linear scan for legacy v1.2.1 indices.
+### Gate 0: Adaptive 4x8-Bit Multi-Index Hashing (MIH) CSR
+- Partitions the first 32 bits of the (optionally mean-centered via `"routing_mean"`) binarized vector into four independent 8-bit sub-words (`256` buckets each).
+- Activates automatically at $N \ge 500{,}000$ (`FlatIndex.DEFAULT_PREFIX_ROUTING_MIN_SIZE`, configurable via `setPrefixRoutingMinSize`); below that threshold, Pithos runs a parallelized Gate-2 SIMD linear scan directly for maximum recall and sub-2 ms latency.
+- Evaluates exact buckets (Pass 1) followed by at least `16` globally margin-ranked (`|zRoute[d]|`) 1-bit Hamming neighbor buckets (Pass 2, bounded by `maxGate0Candidates`), with Pass 3 Hamming-2 fallback when undersaturated.
+- Fully backward-compatible: falls back gracefully to parallel linear scan for legacy v1.2.1 indices without a prefix table.
 
 ### Gate 1: Tombstone & Liveliness Bitmask
 - Evaluates 64-bit metadata bitmasks in zero clock cycles.
 - Instantly skips deleted ($T_i = 1$) or inactive records ($M_i = 0$) prior to accessing vector memory.
 
 ### Gate 2: Tiered Matryoshka SIMD POPC Scan
-- Computes partial Hamming distances tier-by-tier across active candidates using AVX-512 `VPOPCNTDQ` or ARM Neon intrinsics:
+- Computes partial Hamming distances tier-by-tier across active candidates using AVX-512 `VPOPCNTDQ` or ARM Neon intrinsics (on decoupled mean-centered binary codes when `"routing_mean"` is present):
 
     $$
     \mathcal{D}_H^{(k)}(\mathbf{b}_i, \mathbf{b}_q) = \sum_{d=1}^{s_k} b_{i,d} \oplus b_{q,d}
     $$
 
-- Collects the top-$K_{\text{candidate}}$ records for precision refinement.
+- Maintains the top-$K_{\text{candidate}}$ records (`max(600, 60 * k)` with a precision sidecar, `max(64, 4 * k)` without) in an $O(\log K)$ primitive binary max-heap with hoisted 64-bit-aligned scan paths and chunked single-query parallelism.
 
 ### Gate 3: Precision Sidecar Reranking with Monotonic Early Cutoff
 - Maps candidate vectors directly from **FP8 (E4M3)** (`"space": "wht"`), **NVFP4 (E2M1)** (`"space": "wht"`), or **FP16** (`"space": "raw"`) sidecar memory, or falls back to asymmetric rotated L2 distance estimation on 1-bit/2-bit columns when `SidecarMode.NONE` is active.

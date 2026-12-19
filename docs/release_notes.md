@@ -2,6 +2,33 @@
 
 ---
 
+## Pithos v2.2.7 Release Notes — Decoupled Routing Mean-Centering, Adaptive Gate-0 & Max-Heap Gate-2
+
+**Release Date:** December 2026  
+**Target Hardware:** NVIDIA Grace Blackwell GB10 / GB200 Superchips, Apple Silicon (M-Series ARM64), AWS Graviton 4, x86_64 (AVX-512 VPOPCNTDQ), NVMe DMA / io_uring.  
+**Package Version:** `pithos_core-2.2.7.jar` / `pithosdb 2.2.7` / `libpithos v2.2.7`
+
+### Summary
+Pithos v2.2.7 resolves recall bottlenecks on real-world anisotropic neural text embeddings by introducing decoupled corpus mean-centering (`"routing_mean"` in `.pithos` v2 TOC JSON) for binary tiers and MIH routing while keeping Gate-3 precision sidecars in uncentered space, raising the default Gate-0 MIH activation threshold to `500,000` vectors with fixed global margin-ranked Pass-2 probing, and replacing the Gate-2 insertion-sort candidate buffer with a fixed-size binary max-heap and hoisted 64-bit-aligned SIMD scan paths.
+
+### Key Highlights & Improvements:
+* **Decoupled Corpus Mean-Centering (`routing_mean`):** `PithosContainer.writeContainer` computes the corpus mean when a precision sidecar is active (`FP8`/`NVFP4`/`FP16`, `qMode != 2`, `N >= 2`), stores `"routing_mean"` in the container TOC JSON, and quantizes binary tiers and 4x8 MIH keys on `x - routing_mean` while keeping Gate-3 sidecar vectors uncentered to preserve exact original cosine/L2 geometry. Legacy `.pithos` v2 containers without `"routing_mean"` remain 100% backward compatible.
+* **Adaptive Gate-0 Activation & Fixed Pass-2 Probing:** Raised `FlatIndex.DEFAULT_PREFIX_ROUTING_MIN_SIZE` from `2,048` to `500,000` (configurable at runtime via `setPrefixRoutingMinSize`). Removed the premature `1,200`-candidate Pass-2 abort in `searchWithPrefixRouting`, always probing at least `16` globally margin-ranked (`|zRoute[d]|`) Hamming-1 neighbor buckets up to `maxGate0Candidates`.
+* **Max-Heap Gate-2 Scan & Widened Sidecar Pool:** Widened the Gate-2 candidate pool to `max(600, 60 * k)` when a precision sidecar is attached (`max(64, 4 * k)` for bit-only mode), replaced `O(K)` insertion sort with an `O(log K)` primitive binary max-heap (`offerMaxHeap`), added hoisted 64-bit-aligned fast paths (including a specialized 4-tier 64/64/128/128 unroll), and parallelized single-query linear scans across chunks.
+* **End-to-End Routing Parity & Safe MIPS TOC Rewrite:** Propagated `computeRoutingZ` / `transformAndQuantizeQuery` consistently across `queryPlanetaryGrid`, `cudaBatchSearch`, `cudaQueryPlanetaryGrid`, and `vdb_transform_and_quantize` (FPGA/DMA), and hardened the Python MIPS container TOC rewrite in `core.py` with compact JSON serialization and aligned trailer rewriting.
+
+### Verified Real-Data Benchmark (Apple Silicon M4, JDK 25, 100k arXiv `nomic-embed-text-v1.5`, `D=384`, `tiers=[64, 128, 256, 384]`, 1,000 queries vs. exact uncentered FP32 cosine GT):
+| Config | Query Type | Recall@1 | Recall@10 | Single Mean (ms) | Single P95 (ms) | Batch (ms/q) | Batch QPS | Size (MB) | B/vec |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `1bit_fp8` | `asym` | 93.80% | 92.01% | 1.754 | 3.113 | 0.635 | 1,574.5 | 43.50 | 456.1 |
+| `1bit_fp8` | `sym` | 95.00% | 93.80% | 1.614 | 2.601 | 0.361 | 2,768.1 | 43.50 | 456.1 |
+| `2bit_fp8` | `asym` | 94.10% | 94.41% | 2.599 | 4.212 | 1.124 | 889.8 | 48.07 | 504.1 |
+| `2bit_fp8` | `sym` | 95.10% | 95.36% | 2.934 | 5.117 | 1.076 | 929.5 | 48.07 | 504.1 |
+| `1bit_fp4` | `asym` / `sym` | 83.00% / 82.20% | 82.78% / 85.43% | 1.562 / 1.559 | 2.478 / 2.261 | 0.368 / 0.354 | 2,719.9 / 2,828.7 | 27.48 | 288.1 |
+| `2bit_fp4` | `asym` / `sym` | 83.00% / 82.40% | 84.03% / 86.41% | 2.137 / 2.416 | 2.914 / 4.095 | 1.455 / 1.626 | 687.1 / 614.8 | 32.05 | 336.1 |
+
+---
+
 ## Pithos v2.2.6 Release Notes — Finalized Java 25, Vector API Native Image & Unified WHT Parity
 
 **Release Date:** November 2026  

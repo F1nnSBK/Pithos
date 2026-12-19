@@ -268,12 +268,13 @@ class TestPithosContainer(unittest.TestCase):
             if "prefix_table" in toc_dict.get("sections", {}):
                 del toc_dict["sections"]["prefix_table"]
             
-            new_toc_bytes = json.dumps(toc_dict).encode("utf-8")
+            new_toc_bytes = json.dumps(toc_dict, separators=(",", ":")).encode("utf-8")
+            self.assertLessEqual(len(new_toc_bytes), toc_len)
             # Pad with spaces to maintain exact TOC length
             if len(new_toc_bytes) < toc_len:
                 new_toc_bytes += b" " * (toc_len - len(new_toc_bytes))
             f.seek(toc_offset)
-            f.write(new_toc_bytes[:toc_len])
+            f.write(new_toc_bytes)
 
         # 3. Load legacy container and verify search falls back to linear scan seamlessly
         with VectorDb() as db:
@@ -293,6 +294,54 @@ class TestPithosContainer(unittest.TestCase):
                 self.assertEqual(out_ids[i, 0], ids[i])
 
             db.drop_index("legacy_idx")
+
+    def test_06_decoupled_routing_mean_and_anisotropic_recall(self):
+        """Validates decoupled routing_mean in TOC JSON and high Recall@10 on anisotropic vectors."""
+        container_path = os.path.join(self.temp_dir, "anisotropic_routing_mean.pithos")
+        rng = np.random.default_rng(777)
+        dim = 128
+        n_records = 1000
+        n_queries = 40
+        k = 10
+
+        base_dir = rng.standard_normal(dim).astype(np.float32)
+        base_dir /= np.linalg.norm(base_dir)
+        vecs = base_dir + rng.standard_normal((n_records, dim)).astype(np.float32) * 0.08
+        vecs /= np.linalg.norm(vecs, axis=1, keepdims=True)
+        queries = base_dir + rng.standard_normal((n_queries, dim)).astype(np.float32) * 0.08
+        queries /= np.linalg.norm(queries, axis=1, keepdims=True)
+        ids = np.arange(n_records, dtype=np.int64)
+
+        VectorDb.compile_container(
+            path=container_path,
+            records=vecs,
+            ids=ids,
+            tiers=[64, 128],
+            metric="cosine",
+            q_mode=QuantizationMode.ONE_BIT,
+            sidecar_mode=SidecarMode.FP8,
+        )
+
+        with open(container_path, "rb") as f:
+            sb = f.read(128)
+            toc_offset = int.from_bytes(sb[46:54], byteorder="little")
+            toc_len = int.from_bytes(sb[54:58], byteorder="little")
+            f.seek(toc_offset)
+            toc_dict = json.loads(f.read(toc_len).decode("utf-8"))
+            self.assertIn("routing_mean", toc_dict)
+            self.assertEqual(len(toc_dict["routing_mean"]), dim)
+
+        exact_sims = queries @ vecs.T
+        with VectorDb() as db:
+            idx = db.load_index("aniso_idx", container_path)
+            hits = 0
+            for q_idx in range(n_queries):
+                gt = set(np.argsort(-exact_sims[q_idx])[:k].tolist())
+                res_ids, _ = idx.search_numpy(queries[q_idx], k=k)
+                hits += len(gt.intersection(res_ids.tolist()))
+            recall10 = hits / float(n_queries * k)
+            self.assertGreaterEqual(recall10, 0.90, f"Expected Recall@10 >= 0.90, got {recall10:.4f}")
+            db.drop_index("aniso_idx")
 
 
 if __name__ == "__main__":

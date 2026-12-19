@@ -2430,29 +2430,30 @@ class VectorDb:
                 )
                 ffi.check_status(status, "compile monolithic container")
             if is_mips_compile and os.path.exists(path):
-                try:
-                    with open(path, "r+b") as f:
-                        sb = bytearray(f.read(128))
-                        toc_off = int.from_bytes(sb[46:54], byteorder="little", signed=True)
-                        toc_len = int.from_bytes(sb[54:58], byteorder="little", signed=True)
-                        f.seek(toc_off)
-                        toc = json.loads(f.read(toc_len).decode("utf-8"))
-                        toc.get("sections", {}).pop("prefix_table", None)
-                        new_toc = json.dumps(toc).encode("utf-8")
-                        sb[54:58] = len(new_toc).to_bytes(4, byteorder="little", signed=True)
-                        sb[60:76] = bytes(16)
-                        f.seek(0)
-                        f.write(sb)
-                        f.seek(toc_off)
-                        f.write(new_toc)
-                        f.seek(-20, 2)
-                        f.write(
-                            toc_off.to_bytes(8, byteorder="little", signed=True)
-                            + len(new_toc).to_bytes(4, byteorder="little", signed=True)
-                            + b"PITHOSDB"
-                        )
-                except Exception:
-                    pass
+                with open(path, "r+b") as f:
+                    sb = bytearray(f.read(128))
+                    toc_off = int.from_bytes(sb[46:54], byteorder="little", signed=True)
+                    toc_len = int.from_bytes(sb[54:58], byteorder="little", signed=True)
+                    f.seek(toc_off)
+                    toc = json.loads(f.read(toc_len).decode("utf-8"))
+                    toc.get("sections", {}).pop("prefix_table", None)
+                    new_toc = json.dumps(toc, separators=(",", ":")).encode("utf-8")
+                    new_toc_len = len(new_toc)
+                    trailer_off = _align64(toc_off + new_toc_len)
+                    sb[54:58] = new_toc_len.to_bytes(4, byteorder="little", signed=True)
+                    sb[60:76] = bytes(16)
+                    f.seek(0)
+                    f.write(sb)
+                    f.seek(toc_off)
+                    f.write(new_toc)
+                    if trailer_off > toc_off + new_toc_len:
+                        f.write(b"\x00" * (trailer_off - (toc_off + new_toc_len)))
+                    f.write(
+                        toc_off.to_bytes(8, byteorder="little", signed=True)
+                        + new_toc_len.to_bytes(4, byteorder="little", signed=True)
+                        + b"PITHOSDB"
+                    )
+                    f.truncate(trailer_off + 20)
         else:
             _write_pithos_container_file(
                 path=path,

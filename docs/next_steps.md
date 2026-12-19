@@ -4,7 +4,7 @@
 
 ---
 
-## 1. Completed Core Milestones (v2.0 – v2.2.6)
+## 1. Completed Core Milestones (v2.0 – v2.2.7)
 
 | Feature Area | Status | Key Innovations |
 | :--- | :--- | :--- |
@@ -19,6 +19,7 @@
 | **Zero-Allocation BitSets** | **Released (v2.2)** | `ThreadLocal<long[]>` scratch buffers minimizing heap allocations during search queries. |
 | **Zero-Overhead Security** | **Released (v2.2)** | Defensive C-API pointer guards, Superblock/TOC bounds verification, and path traversal sanitization. |
 | **Java 25, Vector API & WHT Parity**| **Released (v2.2.6)** | Finalized Java 25 syntax with GraalVM `-H:+VectorAPISupport`, row-norm energy pruning replacing Jacobi SVD, unified WHT-space FP8/NVFP4 alignment across all layouts, and full native macOS ARM64 execution. |
+| **Decoupled Routing Mean & Max-Heap Gate-2**| **Released (v2.2.7)** | Decoupled `"routing_mean"` centering for binary tiers/MIH with uncentered Gate-3 sidecars, adaptive `500k` Gate-0 activation with margin-ranked Pass-2 probing, `O(log K)` binary max-heap Gate-2 scan, and `92.01–95.36%` verified Recall@10 on 100k real `nomic-embed-text-v1.5` arXiv vectors. |
 
 ---
 

@@ -638,7 +638,7 @@ public class CApi {
             if (index instanceof FlatIndex flatIdx) {
                 int dim = flatIdx.getDimension();
                 float[] javaVector = readFloatArray(inVector, dim);
-                long[] packed = flatIdx.getTransformOperator().transformAndQuantize(javaVector);
+                long[] packed = flatIdx.transformAndQuantizeQuery(javaVector);
                 MemorySegment.copy(
                         packed, 0,
                         MemorySegment.ofAddress(outPacked.rawValue()).reinterpret((long) packed.length * Long.BYTES),
